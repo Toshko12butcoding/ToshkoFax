@@ -1,0 +1,300 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Toshko Fax</title>
+<style>
+body{margin:0;padding:16px;min-height:95vh;background:#1f2a44;color:#fff;font-family:system-ui,sans-serif;text-align:center}
+#num{display:inline-block;padding:10px 20px;border-radius:8px;background:#0b1020;color:#7cfc9a;font:bold 28px monospace;user-select:all}
+svg{display:block;margin:12px auto;max-width:100%}
+button,.btn{display:inline-block;margin:3px;padding:10px 14px;border:0;border-radius:8px;background:#e8eaf0;color:#111;font-size:18px;cursor:pointer}
+#tray,#st{margin:10px;min-height:1.4em;overflow-wrap:anywhere}
+#d{width:222px;margin:8px;padding:6px;text-align:center;font:24px monospace}
+#pad{display:grid;grid-template-columns:repeat(3,70px);gap:8px;justify-content:center}
+#pad button{margin:0}
+#pad #call{background:#35c46a}
+#pad #clr{background:#e85d5d;font-size:16px}
+.pop{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:safe center;gap:16px;padding:16px;overflow:auto;background:#000f;font-size:22px;overflow-wrap:anywhere}
+#list{white-space:pre-line;font-size:16px}
+#warn{color:#ffd24a}
+[hidden]{display:none!important}
+</style>
+
+<div>Your fax number</div>
+<div id="num">connecting...</div>
+<svg width="360" height="190" viewBox="0 0 360 190" role="img" aria-label="Fax machine">
+<rect x="130" y="5" width="120" height="70" fill="#fff"/><path d="M145 22h90M145 36h90M145 50h60" stroke="#999" stroke-width="4"/>
+<rect x="30" y="60" width="300" height="115" rx="16" fill="#cfd3da"/><rect x="120" y="68" width="140" height="12" fill="#444"/>
+<rect x="45" y="72" width="55" height="92" rx="24" fill="#555b66"/>
+<rect x="130" y="95" width="100" height="30" rx="4" fill="#9fe8a8"/><text x="180" y="115" text-anchor="middle" font-family="monospace" fill="#123">FAX READY</text>
+<g fill="#666"><circle cx="250" cy="105" r="7"/><circle cx="275" cy="105" r="7"/><circle cx="300" cy="105" r="7"/><circle cx="250" cy="130" r="7"/><circle cx="275" cy="130" r="7"/><circle cx="300" cy="130" r="7"/></g>
+<rect x="110" y="150" width="150" height="14" fill="#888"/>
+</svg>
+<label class="btn">Add files<input id="files" type="file" multiple hidden></label>
+<label class="btn">Add folder<input id="folder" type="file" webkitdirectory hidden></label>
+<div id="tray"></div>
+<button id="empty" hidden>Remove files</button><br>
+<input id="d" aria-label="Number to dial" placeholder="Dial a number" inputmode="numeric">
+<div id="pad"></div>
+<div id="st" aria-live="polite"></div>
+<button id="open">Open received faxes</button>
+
+<div id="ask" class="pop" hidden>
+  <div id="who"></div>
+  <div id="warn"></div>
+  <div id="list"></div>
+  <div><button id="yes">Accept</button><button id="no">Decline</button></div>
+</div>
+<div id="pop" class="pop" hidden><div id="art"></div><div id="msg"></div><button id="close">Close</button></div>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const KEY = new URLSearchParams(location.search).get('k');
+const PREFIX = 'toshkofax-';
+const PIECE = 16000, WINDOW = 64; // the sender waits for an "ack" after every 64 pieces
+const RISKY = /\.(exe|msi|bat|cmd|com|scr|pif|cpl|dll|ps1|vbs|vbe|js|jse|wsf|hta|jar|lnk|reg|msc|url|docm|xlsm|pptm)$/i;
+let peer, me = '', tray = [], sending = false, dialFail = null;
+let inc = null; // the fax that is ringing or arriving
+
+const pretty = n => `${n.slice(0, 3)}-${n.slice(3, 6)}-${n.slice(6)}`;
+const bytes = b => b < 1e6 ? `${Math.ceil(b / 1000)} KB` : `${(b / 1e6).toFixed(1)} MB`;
+const total = files => files.reduce((sum, f) => sum + f.size, 0);
+const clean = name => name.replace(/[\u202a-\u202e\u2066-\u2069]/g, '').replace(/[ .]+$/, '');
+const say = text => $('st').textContent = text;
+
+// Every launch gets a new number.
+function getNumber() {
+  if (!window.Peer) { $('num').textContent = 'offline'; return say('No internet. Connect, then reload this page.'); }
+  const n = '555' + String(crypto.getRandomValues(new Uint32Array(1))[0] % 1e7).padStart(7, '0');
+  const p = peer = new Peer(PREFIX + n);
+  p.on('open', () => { me = n; $('num').textContent = pretty(n); });
+  p.on('connection', ring);
+  p.on('disconnected', () => setTimeout(() => { if (!p.destroyed && p.disconnected) p.reconnect(); }, 3000));
+  p.on('error', e => {
+    if (e.type === 'unavailable-id') { p.destroy(); getNumber(); }
+    else if (e.type === 'peer-unavailable') dialFail?.(new Error('Nobody is at that number.'));
+    else say(`Line problem (${e.type}). Check your internet or reload.`);
+  });
+}
+
+// ---------- sending ----------
+
+// Turns the other side's messages into something the sender can wait for.
+function replies(conn) {
+  const got = [], waiting = [];
+  let dead = false;
+  const dropped = () => { dead = true; waiting.splice(0).forEach(w => w.no(new Error('The line dropped.'))); };
+  conn.on('data', m => waiting.length ? waiting.shift().ok(m) : got.push(m));
+  conn.on('close', dropped);
+  conn.on('error', dropped);
+  return seconds => new Promise((ok, no) => {
+    if (got.length) return ok(got.shift());
+    if (dead) return no(new Error('The line dropped.'));
+    const timer = setTimeout(() => no(new Error('No answer.')), seconds * 1000);
+    waiting.push({ok: m => { clearTimeout(timer); ok(m); }, no: e => { clearTimeout(timer); no(e); }});
+  });
+}
+
+async function send(number) {
+  if (!me) return say('Still connecting, try again in a moment.');
+  if (number === me) return say('That is your own number. Open a second fax and dial its number.');
+  if (!tray.length) return say('Add files or a folder first.');
+  if (sending) return say('Already sending.');
+  sending = true;
+  const files = tray.slice(), size = total(files.map(f => f.file));
+  let conn;
+  try {
+    say(`Calling ${pretty(number)}...`);
+    conn = peer.connect(PREFIX + number, {reliable: true});
+    const next = replies(conn);
+    await new Promise((ok, no) => {
+      dialFail = no;
+      conn.on('open', ok);
+      setTimeout(() => no(new Error('Could not connect.')), 30000);
+    });
+    conn.send({t: 'offer', files: files.map(f => ({name: f.name, size: f.file.size}))});
+    say('Ringing... waiting for them to press Accept.');
+    const answer = await next(120);
+    if (answer.t !== 'yes') throw new Error(answer.t === 'busy' ? 'That line is busy.' : 'They declined the fax.');
+    let pieces = 0, sent = 0;
+    for (const {file} of files) {
+      for (let at = 0; at < file.size; at += PIECE) {
+        const b = await file.slice(at, at + PIECE).arrayBuffer();
+        conn.send({t: 'piece', b});
+        sent += b.byteLength;
+        if (++pieces % WINDOW === 0) {
+          if ((await next(60)).t !== 'ack') throw new Error('They could not receive it.');
+          say(`Sending... ${Math.floor(sent / size * 100)}%`);
+        }
+      }
+      conn.send({t: 'end'});
+    }
+    if ((await next(300)).t !== 'saved') throw new Error('They could not save it.');
+    say(`Fax delivered to ${pretty(number)}.`);
+    tray = [];
+    showTray();
+  } catch (e) {
+    say(e.message);
+  }
+  dialFail = null;
+  sending = false;
+  conn?.close();
+}
+
+// ---------- receiving: nothing is saved unless you press Accept ----------
+
+function ring(conn) {
+  conn.on('data', m => {
+    if (m.t === 'offer' && inc?.conn !== conn) offer(conn, m.files);
+    else if (inc?.conn === conn && inc.accepted) receive(m);
+  });
+  conn.on('close', () => inc?.conn === conn && hangUp('The caller hung up.'));
+}
+
+function offer(conn, files) {
+  const from = conn.peer.slice(PREFIX.length);
+  if (inc) return conn.send({t: 'busy'});
+  const ok = /^555\d{7}$/.test(from) && files?.length &&
+    files.every(f => typeof f.name === 'string' && Number.isSafeInteger(f.size) && f.size >= 0);
+  if (!ok) return conn.send({t: 'no'});
+  inc = {conn, from, files, i: 0, parts: [], got: 0, all: 0, pieces: 0, saves: Promise.resolve(), last: Date.now()};
+  const names = files.map(f => clean(f.name)).sort((a, b) => RISKY.test(b) - RISKY.test(a));
+  const risky = names.filter(n => RISKY.test(n)).length;
+  $('who').textContent = `${pretty(from)} wants to fax you ${files.length} file(s), ${bytes(total(files))}`;
+  $('warn').textContent = risky ? `Careful: ${risky} of them can run programs. Accept only from someone you trust.` : '';
+  $('list').textContent = names.slice(0, 15).join('\n') + (names.length > 15 ? `\n...and ${names.length - 15} more` : '');
+  $('ask').hidden = false;
+  document.title = 'Incoming fax!';
+}
+
+function receive(m) {
+  const f = inc.files[inc.i];
+  inc.last = Date.now();
+  if (m.t === 'piece' && f) {
+    const part = new Uint8Array(m.b);
+    inc.parts.push(part);
+    inc.got += part.length;
+    inc.all += part.length;
+    if (inc.got > f.size) return broken();
+    if (++inc.pieces % WINDOW === 0) {
+      inc.conn.send({t: 'ack'});
+      say(`Receiving... ${Math.floor(inc.all / total(inc.files) * 100)}%`);
+    }
+  } else if (m.t === 'end' && f && inc.got === f.size) {
+    const blob = new Blob(inc.parts), box = inc.box;
+    inc.saves = inc.saves.then(() => post('/save', {box, name: f.name}, blob));
+    inc.parts = [];
+    inc.got = 0;
+    if (++inc.i === inc.files.length) finish(inc);
+  } else broken();
+}
+
+async function finish(fax) {
+  let ok = true;
+  try { await fax.saves; } catch { ok = false; }
+  fax.conn.send({t: ok ? 'saved' : 'failed'});
+  if (inc === fax) hangUp(ok ? 'Fax received! It is in Downloads\\ToshkoFax.' : 'Could not save the fax.');
+}
+
+function broken() {
+  inc.conn.close();
+  hangUp('The fax arrived broken and was stopped.');
+}
+
+function hangUp(text) {
+  inc = null;
+  $('ask').hidden = true;
+  document.title = 'Toshko Fax';
+  say(text);
+}
+
+// A caller who vanishes must not keep the line busy.
+setInterval(() => inc && Date.now() - inc.last > 130000 && broken(), 5000);
+
+$('yes').onclick = () => {
+  if (!inc) return;
+  const stamp = new Date().toLocaleString('sv-SE').replace(/\D/g, '');
+  const tag = [...crypto.getRandomValues(new Uint8Array(2))].map(x => x.toString(16).padStart(2, '0')).join('');
+  inc.box = `fax-${stamp.slice(0, 8)}-${stamp.slice(8, 14)}-${inc.from}-${tag}`;
+  inc.accepted = true;
+  inc.last = Date.now();
+  $('ask').hidden = true;
+  say('Receiving...');
+  inc.conn.send({t: 'yes'});
+};
+$('no').onclick = () => { inc?.conn.send({t: 'no'}); hangUp('Fax declined.'); };
+
+async function post(path, params, body) {
+  const r = await fetch(`${path}?${new URLSearchParams({k: KEY, ...params})}`, {method: 'POST', body});
+  if (!r.ok) throw new Error('Could not save.');
+}
+$('open').onclick = () => post('/open');
+
+// ---------- picking files and folders ----------
+
+function showTray() {
+  const names = tray.slice(0, 5).map(f => f.name).join(', ') + (tray.length > 5 ? '...' : '');
+  $('tray').textContent = tray.length
+    ? `${tray.length} file(s) ready, ${bytes(total(tray.map(f => f.file)))}: ${names}`
+    : 'Add files or a folder, or drop them on this page.';
+  $('empty').hidden = !tray.length;
+}
+
+$('files').onchange = $('folder').onchange = e => {
+  for (const file of e.target.files) tray.push({name: file.webkitRelativePath || file.name, file});
+  e.target.value = '';
+  showTray();
+};
+$('empty').onclick = () => { tray = []; showTray(); };
+
+async function walk(entry, dir) {
+  if (entry.isFile) {
+    const file = await new Promise((ok, no) => entry.file(ok, no));
+    tray.push({name: dir + entry.name, file});
+  } else {
+    const reader = entry.createReader();
+    let batch;
+    while ((batch = await new Promise((ok, no) => reader.readEntries(ok, no))).length)
+      for (const child of batch) await walk(child, dir + entry.name + '/');
+  }
+}
+document.ondragover = e => e.preventDefault();
+document.ondrop = async e => {
+  e.preventDefault();
+  const entries = [...e.dataTransfer.items].map(i => i.webkitGetAsEntry()).filter(Boolean); // read before any await
+  for (const entry of entries) await walk(entry, '');
+  showTray();
+};
+
+// ---------- dialing ----------
+
+const GOBLIN = '<svg width="220" height="220" viewBox="0 0 200 200"><path d="M50 80L5 35l25 75zM150 80l45-45-25 75z" fill="#5cab3a"/><circle cx="100" cy="110" r="70" fill="#6fc24a"/><circle cx="75" cy="90" r="16" fill="#ff0"/><circle cx="125" cy="90" r="11" fill="#ff0"/><circle cx="78" cy="92" r="6"/><circle cx="123" cy="90" r="4"/><path d="M55 130q45 55 90 0z" fill="#311"/><path d="M75 131l8 14 8-14zM108 131l8 14 8-14z" fill="#fff"/></svg>';
+
+function show(art, msg) {
+  $('art').innerHTML = art;
+  $('msg').textContent = msg;
+  $('pop').hidden = false;
+}
+$('close').onclick = () => $('pop').hidden = true;
+
+function dial() {
+  const n = $('d').value.replace(/\D/g, '');
+  if (n === '123') show('', 'Thanks claude , Toshko12');
+  else if (['67', '69', '420', '69420'].includes(n)) show(GOBLIN, 'You got pranked!');
+  else if (/^555\d{7}$/.test(n)) send(n);
+  else say('Fax numbers look like 555-123-4567.');
+}
+
+for (const k of ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'Clear', '0', 'Call']) {
+  const b = document.createElement('button');
+  b.textContent = k;
+  if (k === 'Call') { b.id = 'call'; b.onclick = dial; }
+  else if (k === 'Clear') { b.id = 'clr'; b.onclick = () => $('d').value = ''; }
+  else b.onclick = () => $('d').value += k;
+  $('pad').append(b);
+}
+$('d').onkeydown = e => { if (e.key === 'Enter') dial(); };
+
+showTray();
+getNumber();
+</script>
