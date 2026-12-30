@@ -20,7 +20,7 @@ To send to yourself, open it twice.
 
 ## Secret numbers
 
-Try `123`. There are prank numbers too.
+Try `123` or '69',`420` and `67` . There are prank numbers too.
 
 ## Build it yourself
 
